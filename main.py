@@ -1,7 +1,18 @@
 #!/usr/bin/env python3
 """Fast exact 0/1 knapsack solver — pure Python 3.13, stdlib only.
 
-Input (stdin):
+I/O contract (make.fun server): the batch is read from a file and the
+answers are written to a file, NOT stdin/stdout. For each test the
+server mounts the batch as /input/<id>.in (the only file in /input)
+and expects the answers in /output/<id>.out; stdin is closed and
+stdout is not read, so a program that only prints its answers writes
+none. Under the kit's process driver (grade-local --driver process)
+the same mounts are exposed through the MAKEFUN_INPUT_DIR and
+MAKEFUN_OUTPUT_DIR environment variables instead of /input and
+/output, so those are checked first. If no input file is found
+anywhere (local testing), fall back to stdin -> stdout.
+
+Input (one batch):
     T
     for each case: N W, then N lines of weight value
 Output: one line per case, the maximum total value with total weight <= W.
@@ -223,10 +234,10 @@ def solve_one(n, W, items):
     return base + _value_dp(kept, W, sum_v)
 
 
-def main():
-    data = list(map(int, sys.stdin.buffer.read().split()))
+def _solve_data(data):
+    """Parse one batch (list of ints) and return the answer lines."""
     if not data:
-        return
+        return []
     t = data[0]
     pos = 1
     out = []
@@ -243,6 +254,55 @@ def main():
             items.append((data[pos], data[pos + 1]))
             pos += 2
         out.append(str(solve_one(n, W, items)))
+    return out
+
+
+def main():
+    import os
+
+    # Server mode: <input>/<id>.in -> <output>/<id>.out (stdin is
+    # closed, stdout is not read). The server mounts exactly one
+    # .in file. Where the input/output live depends on the runner:
+    # the Docker sandbox mounts them at /input and /output, while
+    # the process driver names the same mounts through
+    # MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR, so check the env vars
+    # first and the absolute paths second.
+    in_dir = None
+    out_dir = None
+    for cand_in, cand_out in (
+        (os.environ.get("MAKEFUN_INPUT_DIR"),
+         os.environ.get("MAKEFUN_OUTPUT_DIR")),
+        ("/input", "/output"),
+    ):
+        if not cand_in:
+            continue
+        try:
+            if os.path.isdir(cand_in) and any(
+                f.endswith(".in") for f in os.listdir(cand_in)
+            ):
+                in_dir, out_dir = cand_in, cand_out
+                break
+        except OSError:
+            continue
+    if in_dir is not None:
+        in_files = sorted(
+            f for f in os.listdir(in_dir) if f.endswith(".in")
+        )
+        name = in_files[0]
+        stem = name[:-3]  # strip ".in"
+        with open(os.path.join(in_dir, name), "rb") as fh:
+            data = list(map(int, fh.read().split()))
+        out = _solve_data(data)
+        os.makedirs(out_dir, exist_ok=True)
+        with open(os.path.join(out_dir, stem + ".out"), "w") as fh:
+            if out:
+                fh.write("\n".join(out))
+                fh.write("\n")
+        return
+
+    # Local fallback: stdin -> stdout (no /input file present).
+    data = list(map(int, sys.stdin.buffer.read().split()))
+    out = _solve_data(data)
     sys.stdout.write("\n".join(out))
     if out:
         sys.stdout.write("\n")
