@@ -1,55 +1,84 @@
 #!/usr/bin/env python3
-"""Fast exact 0/1 knapsack solver — pure Python 3.13, stdlib only.
+"""Fast exact 0/1 knapsack solver — Python 3.13, stdlib only.
 
-I/O contract (make.fun server): the batch is read from a file and the
-answers are written to a file, NOT stdin/stdout. For each test the
-server mounts the batch as /input/<id>.in (the only file in /input)
-and expects the answers in /output/<id>.out; stdin is closed and
-stdout is not read, so a program that only prints its answers writes
-none. Under the kit's process driver (grade-local --driver process)
-the same mounts are exposed through the MAKEFUN_INPUT_DIR and
-MAKEFUN_OUTPUT_DIR environment variables instead of /input and
-/output, so those are checked first. If no input file is found
-anywhere (local testing), fall back to stdin -> stdout.
+I/O: batch read from /input/<id>.in (MAKEFUN_INPUT_DIR first, then
+/input), answers to /output/<id>.out; stdin->stdout only if no input
+file exists. Input: T, then per case N W and N weight/value pairs.
+Output: one exact max value per case.
 
-Input (one batch):
-    T
-    for each case: N W, then N lines of weight value
-Output: one line per case, the maximum total value with total weight <= W.
-
-Hybrid exact strategy (all exact, no approximation):
-  1. Preprocess: zero-weight positives are always taken; overweight /
-     non-positive-value items are dropped; if total weight <= W the
-     answer is the sum of all values.
-     NOTE: pairwise "dominated item" removal is NOT used — it is unsafe
-     for 0/1 knapsack. E.g. items (5,26) and (7,11) with W=32: the
-     second is weight/value-dominated by the first, yet the optimum
-     takes both (26+11+...). Dropping it loses value. (The Pareto
-     frontier pruning below is different and safe: it drops dominated
-     *achievable subsets*, where any extension of the dominated subset
-     can be applied to the dominating one instead.)
-  2. Per case, pick the cheapest exact method by estimated cost:
-       - capacity DP (list-comprehension, O(N*W)) when W is small;
-       - value DP (O(N*sumV)) when sumV is small;
-       - meet-in-the-middle (O(2^(N/2))) when N <= ~34 and W / sumV are large;
-       - Pareto-frontier sparse DP otherwise (frontier size is usually
-         far below W / sumV on random data; it aborts to capacity DP if
-         the frontier ever explodes past a bound and capacity DP is
-         bounded).
+Methods (all exact): SWAR big-int lane DP for capacity DP (lanes of
+B bits in one int, C-level ops replace Python loops), value DP,
+meet-in-the-middle, Pareto-frontier sparse DP. Preprocessing takes
+zero-weight positives, drops overweight / non-positive items, and
+returns early when everything fits. Pairwise dominated-item removal
+is NOT used (unsafe for 0/1 knapsack); Pareto pruning of achievable
+subsets is safe and is kept.
 """
+import gc
+import os
 import sys
 from bisect import bisect_right
+
+gc.disable()
+
+
+def _swar_dp(items, W, sum_v):
+    """Max value via SWAR lane DP. Lane w of one big int holds the max
+    value achievable with weight exactly w. Requires every lane value
+    to stay < 2**(B-1) (sum_v < 2**(B-1) is checked by the caller)."""
+    if sum_v < (1 << 15):
+        B = 16
+    elif sum_v < (1 << 31):
+        B = 32
+    else:
+        B = 64
+    lanes = W + 1
+    ALL = (1 << (lanes * B)) - 1
+    lane_all = (1 << B) - 1
+    rep = ALL // lane_all  # every lane == 1
+    hi = rep << (B - 1)  # top bit of every lane
+    dp = 0
+    for wi, vi in items:
+        if wi == 0:
+            continue
+        shifted = (dp << (wi * B)) & ALL
+        # cand lane w = dp[w-wi] + vi for w >= wi (lanes below wi get 0,
+        # not vi: values are < 2**(B-1) so no carry crosses a lane).
+        cand = shifted + (vi * rep & (ALL ^ ((1 << (wi * B)) - 1)))
+        # per-lane max(dp, cand): ge has a lane's top bit set iff cand>=dp
+        ge = ((cand | hi) - dp) & hi
+        sel = ((ge >> (B - 1)) * lane_all) & ALL
+        dp = dp ^ ((dp ^ cand) & sel)
+    # max over lanes, extracted via bytes (B/8 bytes per lane)
+    raw = dp.to_bytes((lanes * B + 7) // 8, "little")
+    step = B // 8
+    best = 0
+    for i in range(0, len(raw), step):
+        v = int.from_bytes(raw[i:i + step], "little")
+        if v > best:
+            best = v
+    return best
+
+
+def _swar_bits(W, sum_v):
+    """Bit length of the SWAR int, or None if a lane cannot hold sum_v."""
+    if sum_v < (1 << 15):
+        B = 16
+    elif sum_v < (1 << 31):
+        B = 32
+    elif sum_v < (1 << 63):
+        B = 64
+    else:
+        return None
+    return (W + 1) * B
 
 
 def _capacity_dp(items, W):
     """Max value for capacity W. items: list[(w, v)]. List-comp DP."""
     dp = [0] * (W + 1)
     for wi, vi in items:
-        if wi == 0:  # cannot happen after preprocessing (v>0 taken, v<=0 dropped)
+        if wi == 0:
             continue
-        # dp[w] = max(dp[w], dp[w-wi] + vi) for w >= wi.
-        # RHS slices are evaluated (copied) before assignment, so this is
-        # a correct 0/1 update, not unbounded.
         dp[wi:] = [a if a >= b else b
                    for a, b in zip(dp[wi:], (x + vi for x in dp[:W + 1 - wi]))]
     return dp[W]
@@ -57,48 +86,35 @@ def _capacity_dp(items, W):
 
 def _value_dp(items, W, sum_v):
     """Min weight to achieve each value; answer = largest v with weight <= W."""
-    INF = W + 1  # any weight > W is infeasible; weights are >= 0
+    INF = W + 1
     dp = [INF] * (sum_v + 1)
     dp[0] = 0
     for wi, vi in items:
-        # descending-value 0/1 update, list-comp over the affected range.
-        # dp[v] = min(dp[v], dp[v-vi] + wi)
         lo = vi
         dp[lo:] = [a if a <= b else b
                    for a, b in zip(dp[lo:], (x + wi for x in dp[:sum_v + 1 - vi]))]
-    # largest feasible value
     for v in range(sum_v, -1, -1):
         if dp[v] <= W:
             return v
     return 0
 
 
-def _pareto(items, W, cap_cost, frontier=None, return_frontier=False):
-    """Sparse Pareto frontier DP.
-
-    frontier: list[(weight, value)] sorted by weight asc, value strictly
-    increasing (no point dominated by another). Returns max value, or
-    None if the frontier exploded and capacity DP is the safer fallback.
-    If `frontier` is given, processing resumes from it (used for the
-    probe in solve_one); with return_frontier=True it returns the
-    frontier list (or None on explosion) instead of the max value.
-    """
+def _pareto(items, W, cap_cost, swar_ok=False, frontier=None,
+            return_frontier=False):
+    """Sparse Pareto frontier DP. frontier: list[(weight, value)]
+    sorted by weight asc, value strictly increasing. Returns max
+    value, or None if the frontier exploded and a fallback exists."""
     if frontier is None:
         frontier = [(0, 0)]
     for wi, vi in items:
-        # shifted frontier, still sorted by weight
         shifted = [(w + wi, v + vi) for (w, v) in frontier if w + wi <= W]
         if not shifted:
             continue
-        # merge two weight-sorted lists, pruning dominated points on the fly
         merged = []
         i = j = 0
         n_old = len(frontier)
         n_new = len(shifted)
         best_v = -1
-        # merged in weight order; for equal weights keep the larger value
-        # (shifted values for a given weight are >= old ones only if ...,
-        #  so handle ties explicitly by taking max per weight below)
         while i < n_old or j < n_new:
             if j >= n_new or (i < n_old and frontier[i][0] < shifted[j][0]):
                 w, v = frontier[i]
@@ -106,7 +122,7 @@ def _pareto(items, W, cap_cost, frontier=None, return_frontier=False):
             elif i >= n_old or shifted[j][0] < frontier[i][0]:
                 w, v = shifted[j]
                 j += 1
-            else:  # equal weight: keep max value
+            else:
                 w = frontier[i][0]
                 v = frontier[i][1] if frontier[i][1] >= shifted[j][1] else shifted[j][1]
                 i += 1
@@ -115,8 +131,8 @@ def _pareto(items, W, cap_cost, frontier=None, return_frontier=False):
                 best_v = v
                 merged.append((w, v))
         frontier = merged
-        if len(frontier) > 30000 and cap_cost <= 200_000_000:
-            return None  # caller falls back to capacity DP
+        if len(frontier) > 30000 and (swar_ok or cap_cost <= 200_000_000):
+            return None
     if return_frontier:
         return frontier
     return frontier[-1][1] if frontier else 0
@@ -133,8 +149,6 @@ def _mitm(items, W):
         subs = [(0, 0)]
         for wi, vi in part:
             subs += [(w + wi, v + vi) for (w, v) in subs if w + wi <= W]
-        # prune to Pareto frontier: sort by weight asc, value desc, keep
-        # strictly increasing values
         subs.sort(key=lambda p: (p[0], -p[1]))
         pruned = []
         best_v = -1
@@ -184,54 +198,53 @@ def solve_one(n, W, items):
     if n == 1:
         return base + kept[0][1]
 
-    cap_cost = n * (W + 1)
-    val_cost = n * (sum_v + 1)
+    # ---- cost model (microseconds, rough) ---------------------------
+    # list DP element ~0.28us; SWAR item ~40us + 0.002us per bit;
+    # MITM subset ~0.5us.
+    bits = _swar_bits(W, sum_v)
+    swar_ok = bits is not None and bits <= 64_000_000
+    swar_us = n * (40 + bits * 0.002) if swar_ok else float("inf")
+    cap_us = n * (W + 1) * 0.28
+    val_us = n * (sum_v + 1) * 0.28
+
+    def cheapest_dp():
+        # cheapest of SWAR / capacity DP / value DP
+        if swar_us <= cap_us and swar_us <= val_us:
+            return _swar_dp(kept, W, sum_v)
+        if cap_us <= val_us:
+            return _capacity_dp(kept, W)
+        return _value_dp(kept, W, sum_v)
 
     # ---- choose method ----------------------------------------------
-    # Small capacity: capacity DP (list-comp) is predictable and fast.
     if W <= 3000:
-        return base + _capacity_dp(kept, W)
-    # Small total value: value DP.
+        # SWAR bits are tiny here (<= ~192k); list DP only if no lane fits.
+        return base + (_swar_dp(kept, W, sum_v) if swar_ok
+                       else _capacity_dp(kept, W))
     if sum_v <= 3000:
         return base + _value_dp(kept, W, sum_v)
-    # Small N, large W / sumV: meet-in-the-middle.
     if n <= 34:
-        # MITM cost ~2^(n/2); only use it when it beats both DPs.
-        if (1 << (n // 2)) < min(cap_cost, val_cost):
+        mitm_us = (1 << (n // 2)) * 0.5
+        if mitm_us < min(swar_us, val_us, cap_us):
             return base + _mitm(kept, W)
-        # otherwise fall through to the cheaper DP
-        if cap_cost <= val_cost:
-            return base + _capacity_dp(kept, W)
-        return base + _value_dp(kept, W, sum_v)
+        return base + cheapest_dp()
     # Large N, large W: Pareto frontier (usually far sparser than W),
-    # but it explodes on dense small-weight/value data, where capacity
-    # DP is faster. Probe it on the first 100 items: a frontier already
-    # >1000 points there means dense data — switch to the cheaper DP
-    # if that DP is bounded (<= ~20M ops, ~2 s of list-comp DP).
-    # (After 40 items the frontier is still small even on dense data —
-    # ~265 points — so a 40-item probe does not discriminate.)
-    if cap_cost <= 5_000_000:
-        # DP is cheap enough that it is the safe choice.
-        return base + _capacity_dp(kept, W)
+    # but it explodes on dense small-weight/value data. Probe it on
+    # the first 100 items: a frontier already >1000 points there means
+    # dense data — switch to the cheapest DP if one is bounded.
+    if min(swar_us, cap_us, val_us) <= 1_400_000:
+        return base + cheapest_dp()
     probe_n = min(n, 100)
-    frontier = _pareto(kept[:probe_n], W, cap_cost, return_frontier=True)
-    if frontier is not None and len(frontier) > 1000 and min(cap_cost, val_cost) <= 20_000_000:
-        if cap_cost <= val_cost:
-            return base + _capacity_dp(kept, W)
-        return base + _value_dp(kept, W, sum_v)
+    frontier = _pareto(kept[:probe_n], W, n * (W + 1), swar_ok,
+                       return_frontier=True)
+    if frontier is not None and len(frontier) > 1000:
+        return base + cheapest_dp()
     if frontier is None:
-        # probe itself exploded (only possible when a DP is bounded):
-        # fall back to the cheaper DP.
-        if cap_cost <= val_cost:
-            return base + _capacity_dp(kept, W)
-        return base + _value_dp(kept, W, sum_v)
-    result = _pareto(kept[probe_n:], W, cap_cost, frontier=frontier)
+        return base + cheapest_dp()
+    result = _pareto(kept[probe_n:], W, n * (W + 1), swar_ok,
+                     frontier=frontier)
     if result is not None:
         return base + result
-    # Frontier exploded mid-run: fall back to the cheaper DP.
-    if cap_cost <= val_cost:
-        return base + _capacity_dp(kept, W)
-    return base + _value_dp(kept, W, sum_v)
+    return base + cheapest_dp()
 
 
 def _solve_data(data):
@@ -258,15 +271,11 @@ def _solve_data(data):
 
 
 def main():
-    import os
-
-    # Server mode: <input>/<id>.in -> <output>/<id>.out (stdin is
-    # closed, stdout is not read). The server mounts exactly one
-    # .in file. Where the input/output live depends on the runner:
-    # the Docker sandbox mounts them at /input and /output, while
-    # the process driver names the same mounts through
-    # MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR, so check the env vars
-    # first and the absolute paths second.
+    # Server mode: <input>/<id>.in -> <output>/<id>.out. The server
+    # mounts exactly one .in file; the Docker sandbox mounts them at
+    # /input and /output, while the process driver names the same
+    # mounts through MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR, so check
+    # the env vars first and the absolute paths second.
     in_dir = None
     out_dir = None
     for cand_in, cand_out in (
@@ -298,7 +307,8 @@ def main():
             if out:
                 fh.write("\n".join(out))
                 fh.write("\n")
-        return
+        sys.stdout.flush()
+        os._exit(0)
 
     # Local fallback: stdin -> stdout (no /input file present).
     data = list(map(int, sys.stdin.buffer.read().split()))
@@ -306,6 +316,8 @@ def main():
     sys.stdout.write("\n".join(out))
     if out:
         sys.stdout.write("\n")
+    sys.stdout.flush()
+    os._exit(0)
 
 
 if __name__ == "__main__":
